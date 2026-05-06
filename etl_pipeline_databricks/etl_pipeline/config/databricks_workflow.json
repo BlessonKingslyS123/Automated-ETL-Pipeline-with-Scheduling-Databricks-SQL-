@@ -1,0 +1,124 @@
+{
+  "name": "customer_etl_pipeline",
+  "description": "Automated ETL: CRM + Orders API → Delta Lake Gold",
+
+  "schedule": {
+    "quartz_cron_expression": "0 0 3 * * ?",
+    "timezone_id": "UTC",
+    "pause_status": "UNPAUSED"
+  },
+
+  "max_concurrent_runs": 1,
+
+  "email_notifications": {
+    "on_failure": ["data-eng-alerts@company.com"],
+    "on_success": [],
+    "no_alert_for_skipped_runs": true
+  },
+
+  "notification_settings": {
+    "no_alert_for_skipped_runs": true,
+    "no_alert_for_canceled_runs": false
+  },
+
+  "tags": {
+    "team": "data-engineering",
+    "env": "production",
+    "pipeline": "customer_etl"
+  },
+
+  "tasks": [
+    {
+      "task_key": "extract_and_transform",
+      "description": "Extract from CRM + API, transform to Silver",
+      "job_cluster_key": "etl_cluster",
+      "python_wheel_task": {
+        "package_name": "etl_pipeline",
+        "entry_point": "run_pipeline",
+        "parameters": ["--config", "customer_etl"]
+      },
+      "libraries": [
+        {"pypi": {"package": "delta-spark==3.1.0"}},
+        {"pypi": {"package": "requests==2.31.0"}}
+      ],
+      "timeout_seconds": 7200,
+      "max_retries": 2,
+      "min_retry_interval_millis": 300000,
+      "retry_on_timeout": false
+    },
+    {
+      "task_key": "data_quality_report",
+      "description": "Run audit SQL and surface quality metrics",
+      "depends_on": [{"task_key": "extract_and_transform"}],
+      "job_cluster_key": "etl_cluster",
+      "notebook_task": {
+        "notebook_path": "/Repos/data-eng/etl_pipeline/notebooks/quality_report",
+        "source": "WORKSPACE",
+        "base_parameters": {
+          "audit_table": "main.etl_ops.pipeline_audit"
+        }
+      },
+      "timeout_seconds": 1800
+    },
+    {
+      "task_key": "optimize_gold_table",
+      "description": "OPTIMIZE + VACUUM Gold table after successful load",
+      "depends_on": [{"task_key": "data_quality_report"}],
+      "job_cluster_key": "etl_cluster",
+      "sql_task": {
+        "query": {
+          "query_id": "REPLACE_WITH_DATABRICKS_SQL_QUERY_ID"
+        },
+        "warehouse_id": "REPLACE_WITH_WAREHOUSE_ID"
+      },
+      "timeout_seconds": 3600
+    }
+  ],
+
+  "job_clusters": [
+    {
+      "job_cluster_key": "etl_cluster",
+      "new_cluster": {
+        "spark_version": "14.3.x-scala2.12",
+        "node_type_id": "i3.xlarge",
+        "num_workers": 4,
+        "autoscale": {
+          "min_workers": 2,
+          "max_workers": 8
+        },
+        "spark_conf": {
+          "spark.sql.extensions": "io.delta.sql.DeltaSparkSessionExtension",
+          "spark.sql.catalog.spark_catalog": "org.apache.spark.sql.delta.catalog.DeltaCatalog",
+          "spark.databricks.delta.optimizeWrite.enabled": "true",
+          "spark.databricks.delta.autoCompact.enabled": "true"
+        },
+        "aws_attributes": {
+          "instance_profile_arn": "arn:aws:iam::ACCOUNT:instance-profile/etl-role",
+          "availability": "SPOT_WITH_FALLBACK"
+        },
+        "init_scripts": [
+          {
+            "workspace": {
+              "destination": "/Repos/data-eng/etl_pipeline/init/install_deps.sh"
+            }
+          }
+        ]
+      }
+    }
+  ],
+
+  "parameters": [
+    {"name": "env",         "default": "production"},
+    {"name": "dry_run",     "default": "false"}
+  ],
+
+  "health": {
+    "rules": [
+      {
+        "metric": "RUN_DURATION_SECONDS",
+        "op": "GREATER_THAN",
+        "value": 3600
+      }
+    ]
+  }
+}
